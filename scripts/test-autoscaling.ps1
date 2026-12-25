@@ -76,15 +76,22 @@ if (-not $SsmReady) {
 
 $StressCmd = "nohup stress-ng --cpu 2 --cpu-load $CpuLoadPercent --timeout ${DurationSeconds}s >/var/log/stress-ng.log 2>&1 &"
 $ParamJson = (@{ commands = @($StressCmd) } | ConvertTo-Json -Compress)
+$ParamFile = Join-Path $LogDir "ssm-stress-params.json"
+[System.IO.File]::WriteAllText($ParamFile, $ParamJson, (New-Object System.Text.UTF8Encoding($false)))
+$ParamUri = "file://$($ParamFile -replace '\\', '/')"
 
 $CommandId = aws ssm send-command `
     --region $Region `
     --document-name "AWS-RunShellScript" `
     --comment "CSC3074 Auto-Scaling CPU load test" `
     --instance-ids $ActiveInstanceIds `
-    --parameters $ParamJson `
+    --parameters $ParamUri `
     --query "Command.CommandId" `
     --output text
+
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($CommandId)) {
+    throw "Failed to dispatch stress-ng via aws ssm send-command (CommandId was empty)."
+}
 
 Write-Evidence "Dispatched stress-ng via SSM Command ID: $CommandId"
 
