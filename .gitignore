@@ -1,0 +1,32 @@
+# Terraform local state and variables
+**/.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfvars
+!*.tfvars.example
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Secrets & environment files
+.env
+.env.*
+*.pem
+*.key
+*.crt
+app.env
+
+# Logs & temporary evaluation artifacts
+logs/
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
