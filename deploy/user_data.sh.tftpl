@@ -10,8 +10,25 @@ AWS_REGION="${aws_region}"
 APP_GIT_REPO_URL="${app_git_repo_url}"
 APP_GIT_BRANCH="${app_git_branch}"
 
-echo "=== [1/6] Installing required packages on Amazon Linux 2023 ==="
-dnf install -y nginx openssl git python3 python3-pip stress-ng jq
+echo "=== [1/6] Configuring 1 GiB swapfile & installing packages on Amazon Linux 2023 ==="
+if [ ! -f /swapfile ]; then
+  fallocate -l 1G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=1024
+  chmod 600 /swapfile
+  mkswap /swapfile
+  swapon /swapfile
+  grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+
+dnf install -y nginx openssl git python3 python3-pip stress-ng jq nodejs24 nodejs24-npm
+if ! command -v node >/dev/null 2>&1 && [ -x /usr/bin/node-24 ]; then
+  ln -sf /usr/bin/node-24 /usr/local/bin/node
+fi
+if ! command -v npm >/dev/null 2>&1 && [ -x /usr/bin/npm-24 ]; then
+  ln -sf /usr/bin/npm-24 /usr/local/bin/npm
+fi
+export PATH="/usr/local/bin:$PATH"
+node --version
+npm --version
 
 echo "=== [2/6] Generating Nginx backend TLS certificate ==="
 mkdir -p /etc/pki/nginx
@@ -236,13 +253,14 @@ PYEOF
 cat > /opt/meeting-app/launcher.sh <<'EOF'
 #!/bin/bash
 set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-if [ -x /opt/meeting-app/repo/app/start.sh ]; then
-  echo "Starting real application via /opt/meeting-app/repo/app/start.sh"
+if [ -x /opt/meeting-app/repo/app/start.sh ] && [ -n "$${DB_HOST:-}" ] && [ -n "$${S3_BUCKET_NAME:-}" ]; then
+  echo "Starting Roomly application via /opt/meeting-app/repo/app/start.sh"
   cd /opt/meeting-app/repo/app
   exec /opt/meeting-app/repo/app/start.sh
 else
-  echo "No executable /opt/meeting-app/repo/app/start.sh found; starting fallback verification server."
+  echo "Roomly app or SSM DB_HOST/S3_BUCKET_NAME not yet configured; running verification server."
   exec /usr/bin/python3 /opt/meeting-app/fallback_server.py
 fi
 EOF
@@ -255,12 +273,41 @@ if [ -n "$${APP_GIT_REPO_URL}" ]; then
     echo "WARN: Git clone failed; continuing with fallback verification server."
 fi
 
+if [ -f /opt/meeting-app/repo/app/start.sh ]; then
+  chmod +x /opt/meeting-app/repo/app/start.sh
+fi
+if [ -f /opt/meeting-app/repo/app/scripts/prepare.mjs ]; then
+  echo "=== Pre-building Roomly dependencies and frontend assets ==="
+  (cd /opt/meeting-app/repo/app && node scripts/prepare.mjs) || \
+    echo "WARN: Roomly pre-build failed; check /var/log/user-data.log."
+fi
+
 cat > /opt/meeting-app/update-app.sh <<EOF
 #!/bin/bash
 set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 APP_GIT_REPO_URL="$${APP_GIT_REPO_URL}"
 APP_GIT_BRANCH="$${APP_GIT_BRANCH}"
+
+echo "=== Ensuring 1 GiB swapfile & Node.js 24 are available ==="
+if [ ! -f /swapfile ]; then
+  fallocate -l 1G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=1024
+  chmod 600 /swapfile
+  mkswap /swapfile
+  swapon /swapfile
+  grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+
+if ! command -v node >/dev/null 2>&1 || ! node -e "process.exit(Number(process.versions.node.split('.')[0]) >= 24 ? 0 : 1)" 2>/dev/null; then
+  dnf install -y nodejs24 nodejs24-npm
+  if ! command -v node >/dev/null 2>&1 && [ -x /usr/bin/node-24 ]; then
+    ln -sf /usr/bin/node-24 /usr/local/bin/node
+  fi
+  if ! command -v npm >/dev/null 2>&1 && [ -x /usr/bin/npm-24 ]; then
+    ln -sf /usr/bin/npm-24 /usr/local/bin/npm
+  fi
+fi
 
 echo "=== Refreshing SSM environment parameters ==="
 /etc/meeting-app/refresh-env.sh || true
@@ -279,12 +326,29 @@ fi
 if [ -f /opt/meeting-app/repo/app/start.sh ]; then
   chmod +x /opt/meeting-app/repo/app/start.sh
 fi
+if [ -f /opt/meeting-app/repo/app/scripts/prepare.mjs ]; then
+  echo "=== Pre-building Roomly dependencies and frontend assets ==="
+  (cd /opt/meeting-app/repo/app && node scripts/prepare.mjs)
+fi
 
 echo "=== Restarting meeting-app and reloading Nginx ==="
 systemctl restart meeting-app.service
 nginx -t && systemctl reload nginx
-curl -skf "https://127.0.0.1:$${APP_TLS_PORT}/health"
-echo ""
+
+echo "=== Waiting for local HTTPS /health check (up to 180s) ==="
+HEALTH_OK=0
+for i in \$(seq 1 36); do
+  if curl -skf "https://127.0.0.1:$${APP_TLS_PORT}/health"; then
+    HEALTH_OK=1
+    echo ""
+    break
+  fi
+  sleep 5
+done
+if [ "\$HEALTH_OK" -ne 1 ]; then
+  echo "ERROR: Local HTTPS /health did not pass within 180s." >&2
+  exit 1
+fi
 echo "=== Zero-SSH update completed successfully ==="
 EOF
 chmod 755 /opt/meeting-app/update-app.sh
@@ -299,6 +363,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/meeting-app
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 EnvironmentFile=-/etc/meeting-app/app.env
 ExecStart=/opt/meeting-app/launcher.sh
 Restart=always

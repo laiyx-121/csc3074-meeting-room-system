@@ -28,8 +28,8 @@ s3_bucket_name = ""
 # SSM Parameter Store prefix where DB/S3/app config values are stored.
 ssm_parameter_prefix = "/csc3074/meeting-room"
 
-# Set to your team's HTTPS GitHub repository URL once pushed.
-app_git_repo_url = ""
+# Team HTTPS GitHub repository URL cloned onto EC2 instances during bootstrap.
+app_git_repo_url = "https://github.com/laiyx-121/csc3074-meeting-room-system.git"
 app_git_branch   = "main"
 
 # 1-minute EC2 CloudWatch metrics ensure Target Tracking reacts within ~3-4 minutes during tests.
