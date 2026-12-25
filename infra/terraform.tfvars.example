@@ -1,0 +1,37 @@
+# Copy this file to terraform.tfvars and adjust values as needed.
+# Do NOT commit terraform.tfvars if it contains account-specific sensitive values.
+
+# Initially proposed ap-southeast-1; AWS Academy Learner Lab restricts VPC/EC2 creation to us-east-1.
+aws_region           = "us-east-1"
+azs                  = ["us-east-1a", "us-east-1b"]
+project_name         = "csc3074-meeting-room"
+instance_type        = "t3.micro"
+ebs_volume_size_gb   = 8
+app_tls_port         = 8443
+app_internal_port    = 8000
+asg_min_size         = 2
+asg_desired_capacity = 2
+asg_max_size         = 3
+cpu_target_value     = 60.0
+
+# Leave empty to automatically import a zero-cost self-signed ACM certificate.
+# Set to a validated ACM certificate ARN if your team connects a custom domain.
+acm_certificate_arn = ""
+
+# Uses AWS Academy Learner Lab's built-in instance profile (blocks iam:CreateRole).
+# Leave empty on standard AWS accounts to let Terraform create a least-privilege profile.
+existing_iam_instance_profile_name = "LabInstanceProfile"
+
+# Set once the private S3 room-images bucket exists to attach scoped object R/W permissions.
+s3_bucket_name = ""
+
+# SSM Parameter Store prefix where DB/S3/app config values are stored.
+ssm_parameter_prefix = "/csc3074/meeting-room"
+
+# Set to your team's HTTPS GitHub repository URL once pushed.
+app_git_repo_url = ""
+app_git_branch   = "main"
+
+# 1-minute EC2 CloudWatch metrics ensure Target Tracking reacts within ~3-4 minutes during tests.
+# Set false for $0 CloudWatch basic monitoring (5-min intervals) when idle.
+enable_detailed_monitoring = true
