@@ -1,0 +1,20 @@
+# Reference copy of the systemd unit installed by deploy/user_data.sh.tftpl
+# at /etc/systemd/system/meeting-app.service.
+
+[Unit]
+Description=CSC3074 Meeting Room Reservation Application
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/meeting-app
+EnvironmentFile=-/etc/meeting-app/app.env
+ExecStart=/opt/meeting-app/launcher.sh
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

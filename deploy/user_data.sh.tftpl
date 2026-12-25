@@ -1,0 +1,319 @@
+#!/bin/bash
+set -euxo pipefail
+
+exec > >(tee -a /var/log/user-data.log | logger -t user-data -s 2>/dev/console) 2>&1
+
+APP_TLS_PORT="${app_tls_port}"
+APP_INTERNAL_PORT="${app_internal_port}"
+SSM_PREFIX="${ssm_parameter_prefix}"
+AWS_REGION="${aws_region}"
+APP_GIT_REPO_URL="${app_git_repo_url}"
+APP_GIT_BRANCH="${app_git_branch}"
+
+echo "=== [1/6] Installing required packages on Amazon Linux 2023 ==="
+dnf install -y nginx openssl git python3 python3-pip stress-ng jq
+
+echo "=== [2/6] Generating Nginx backend TLS certificate ==="
+mkdir -p /etc/pki/nginx
+openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+  -keyout /etc/pki/nginx/server.key \
+  -out /etc/pki/nginx/server.crt \
+  -subj "/CN=meeting-room-backend.internal/O=CSC3074"
+chmod 600 /etc/pki/nginx/server.key
+chmod 644 /etc/pki/nginx/server.crt
+
+echo "=== [3/6] Writing Nginx reverse proxy config (TLS :$${APP_TLS_PORT} -> 127.0.0.1:$${APP_INTERNAL_PORT}) ==="
+cat > /etc/nginx/conf.d/meeting-app.conf <<EOF
+server {
+    listen $${APP_TLS_PORT} ssl;
+    listen [::]:$${APP_TLS_PORT} ssl;
+    server_name _;
+
+    ssl_certificate     /etc/pki/nginx/server.crt;
+    ssl_certificate_key /etc/pki/nginx/server.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers on;
+
+    # Allow room image uploads (up to 10 MB) for admin S3 upload feature.
+    client_max_body_size 10M;
+
+    location /health {
+        proxy_pass http://127.0.0.1:$${APP_INTERNAL_PORT}/health;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        access_log off;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:$${APP_INTERNAL_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 60s;
+    }
+}
+EOF
+
+echo "=== [4/6] Configuring SSM Parameter Store environment loader ==="
+mkdir -p /etc/meeting-app /opt/meeting-app
+chmod 700 /etc/meeting-app
+
+cat > /etc/meeting-app/refresh-env.sh <<EOF
+#!/bin/bash
+set -euo pipefail
+
+TMP_FILE="\$(mktemp)"
+trap 'rm -f "\$TMP_FILE"' EXIT
+
+echo "# Auto-generated from SSM Parameter Store ($${SSM_PREFIX})" > "\$TMP_FILE"
+echo "AWS_REGION=$${AWS_REGION}" >> "\$TMP_FILE"
+echo "APP_PORT=$${APP_INTERNAL_PORT}" >> "\$TMP_FILE"
+
+if aws ssm get-parameters-by-path \
+    --region "$${AWS_REGION}" \
+    --path "$${SSM_PREFIX}" \
+    --recursive \
+    --with-decryption \
+    --output json > /tmp/ssm_params.json 2>/dev/null; then
+  jq -r '.Parameters[] | (.Name | split("/") | last | ascii_upcase) + "=" + (.Value | @sh)' /tmp/ssm_params.json >> "\$TMP_FILE" || true
+  rm -f /tmp/ssm_params.json
+else
+  echo "INFO: No SSM parameters found yet under $${SSM_PREFIX}; continuing with defaults."
+fi
+
+install -m 600 "\$TMP_FILE" /etc/meeting-app/app.env
+EOF
+chmod 700 /etc/meeting-app/refresh-env.sh
+/etc/meeting-app/refresh-env.sh || true
+
+echo "=== [5/6] Installing fallback multi-AZ verification app & update script ==="
+cat > /opt/meeting-app/fallback_server.py <<'PYEOF'
+import datetime
+import html
+import http.server
+import json
+import os
+import urllib.request
+
+PORT = int(os.environ.get("APP_PORT", "8000"))
+
+
+def get_imds_value(path: str) -> str:
+    try:
+        token_req = urllib.request.Request(
+            "http://169.254.169.254/latest/api/token",
+            method="PUT",
+            headers={"X-aws-ec2-metadata-token-ttl-seconds": "21600"},
+        )
+        with urllib.request.urlopen(token_req, timeout=1.5) as resp:
+            token = resp.read().decode("utf-8")
+
+        meta_req = urllib.request.Request(
+            f"http://169.254.169.254/latest/meta-data/{path}",
+            headers={"X-aws-ec2-metadata-token": token},
+        )
+        with urllib.request.urlopen(meta_req, timeout=1.5) as resp:
+            return resp.read().decode("utf-8")
+    except Exception:
+        return "unknown"
+
+
+INSTANCE_ID = get_imds_value("instance-id")
+AVAILABILITY_ZONE = get_imds_value("placement/availability-zone")
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        utc_now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+        if self.path.startswith("/health"):
+            payload = {
+                "status": "healthy",
+                "service": "meeting-room-reservation",
+                "mode": "infrastructure-verification-fallback",
+                "instance_id": INSTANCE_ID,
+                "az": AVAILABILITY_ZONE,
+                "timestamp": utc_now,
+            }
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        fwd_proto = html.escape(self.headers.get("X-Forwarded-Proto", "http"))
+        fwd_for = html.escape(self.headers.get("X-Forwarded-For", self.client_address[0]))
+        page = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CSC3074 Meeting Room System - Infrastructure Active</title>
+  <style>
+    body {{
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f172a;
+      color: #e2e8f0;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      margin: 0;
+      padding: 20px;
+    }}
+    .card {{
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 14px;
+      max-width: 620px;
+      width: 100%;
+      padding: 28px;
+      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.35);
+    }}
+    .badge {{
+      display: inline-block;
+      background: #065f46;
+      color: #a7f3d0;
+      font-weight: 600;
+      font-size: 0.8rem;
+      padding: 4px 12px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+    }}
+    h1 {{ margin: 0 0 8px 0; font-size: 1.5rem; color: #f8fafc; }}
+    p {{ color: #94a3b8; margin: 0 0 20px 0; line-height: 1.5; }}
+    table {{ width: 100%; border-collapse: collapse; }}
+    td {{
+      padding: 10px 8px;
+      border-top: 1px solid #334155;
+      font-size: 0.95rem;
+    }}
+    td.label {{ color: #94a3b8; width: 42%; }}
+    td.val {{ color: #38bdf8; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; }}
+    .footer {{ margin-top: 20px; font-size: 0.82rem; color: #64748b; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <span class="badge">HEALTHY &bull; END-TO-END TLS ACTIVE</span>
+    <h1>CSC3074 Meeting Room Reservation System</h1>
+    <p>Infrastructure verification endpoint served behind Application Load Balancer and Nginx TLS reverse proxy. Replace via <code>/app/start.sh</code> once application code is merged.</p>
+    <table>
+      <tr><td class="label">EC2 Instance ID</td><td class="val">{html.escape(INSTANCE_ID)}</td></tr>
+      <tr><td class="label">Availability Zone</td><td class="val">{html.escape(AVAILABILITY_ZONE)}</td></tr>
+      <tr><td class="label">Forwarded Protocol</td><td class="val">{fwd_proto}</td></tr>
+      <tr><td class="label">Client IP (X-Forwarded-For)</td><td class="val">{fwd_for}</td></tr>
+      <tr><td class="label">Server Time</td><td class="val">{html.escape(utc_now)}</td></tr>
+    </table>
+    <div class="footer">Refresh this page to observe ALB distributing requests across both Availability Zones.</div>
+  </div>
+</body>
+</html>"""
+        body = page.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        print(f"[fallback] {self.address_string()} - {format % args}", flush=True)
+
+
+if __name__ == "__main__":
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    print(f"Serving fallback app on 127.0.0.1:{PORT} (instance={INSTANCE_ID}, az={AVAILABILITY_ZONE})", flush=True)
+    server.serve_forever()
+PYEOF
+
+cat > /opt/meeting-app/launcher.sh <<'EOF'
+#!/bin/bash
+set -euo pipefail
+
+if [ -x /opt/meeting-app/repo/app/start.sh ]; then
+  echo "Starting real application via /opt/meeting-app/repo/app/start.sh"
+  cd /opt/meeting-app/repo/app
+  exec /opt/meeting-app/repo/app/start.sh
+else
+  echo "No executable /opt/meeting-app/repo/app/start.sh found; starting fallback verification server."
+  exec /usr/bin/python3 /opt/meeting-app/fallback_server.py
+fi
+EOF
+chmod 755 /opt/meeting-app/launcher.sh
+
+# Optionally clone the application repository during first boot.
+if [ -n "$${APP_GIT_REPO_URL}" ]; then
+  echo "Cloning $${APP_GIT_REPO_URL} (branch: $${APP_GIT_BRANCH})"
+  git clone --depth 1 -b "$${APP_GIT_BRANCH}" "$${APP_GIT_REPO_URL}" /opt/meeting-app/repo || \
+    echo "WARN: Git clone failed; continuing with fallback verification server."
+fi
+
+cat > /opt/meeting-app/update-app.sh <<EOF
+#!/bin/bash
+set -euo pipefail
+
+APP_GIT_REPO_URL="$${APP_GIT_REPO_URL}"
+APP_GIT_BRANCH="$${APP_GIT_BRANCH}"
+
+echo "=== Refreshing SSM environment parameters ==="
+/etc/meeting-app/refresh-env.sh || true
+
+if [ -d /opt/meeting-app/repo/.git ]; then
+  echo "=== Pulling latest code from branch $${APP_GIT_BRANCH} ==="
+  git -C /opt/meeting-app/repo fetch origin "$${APP_GIT_BRANCH}"
+  git -C /opt/meeting-app/repo reset --hard "origin/$${APP_GIT_BRANCH}"
+elif [ -n "\$APP_GIT_REPO_URL" ]; then
+  echo "=== Cloning repository for the first time ==="
+  git clone --depth 1 -b "\$APP_GIT_BRANCH" "\$APP_GIT_REPO_URL" /opt/meeting-app/repo
+else
+  echo "INFO: No repository configured; only refreshed environment and restarting service."
+fi
+
+if [ -f /opt/meeting-app/repo/app/start.sh ]; then
+  chmod +x /opt/meeting-app/repo/app/start.sh
+fi
+
+echo "=== Restarting meeting-app and reloading Nginx ==="
+systemctl restart meeting-app.service
+nginx -t && systemctl reload nginx
+curl -skf "https://127.0.0.1:$${APP_TLS_PORT}/health"
+echo ""
+echo "=== Zero-SSH update completed successfully ==="
+EOF
+chmod 755 /opt/meeting-app/update-app.sh
+
+echo "=== [6/6] Enabling systemd services (meeting-app + nginx) ==="
+cat > /etc/systemd/system/meeting-app.service <<'EOF'
+[Unit]
+Description=CSC3074 Meeting Room Reservation Application
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/meeting-app
+EnvironmentFile=-/etc/meeting-app/app.env
+ExecStart=/opt/meeting-app/launcher.sh
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now meeting-app.service
+
+nginx -t
+systemctl enable --now nginx.service
+
+echo "=== Bootstrap complete! ==="
