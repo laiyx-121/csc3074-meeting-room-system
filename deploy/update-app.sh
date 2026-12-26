@@ -26,7 +26,11 @@ if ! command -v node >/dev/null 2>&1 || ! node -e "process.exit(Number(process.v
   fi
 fi
 
-echo "=== Refreshing SSM environment parameters ==="
+echo "=== Refreshing RDS CA bundle & SSM environment parameters ==="
+if [ ! -s /etc/meeting-app/rds-ca-bundle.pem ]; then
+  curl -fsSL "https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem" -o /etc/meeting-app/rds-ca-bundle.pem
+  chmod 644 /etc/meeting-app/rds-ca-bundle.pem
+fi
 /etc/meeting-app/refresh-env.sh || true
 
 if [ -d /opt/meeting-app/repo/.git ]; then

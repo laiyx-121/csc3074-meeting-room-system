@@ -15,7 +15,8 @@ param(
 
     [string]$Region = "us-east-1",
     [string]$AsgName = "csc3074-meeting-room-asg",
-    [string]$AlbName = "csc3074-meeting-room-alb"
+    [string]$AlbName = "csc3074-meeting-room-alb",
+    [string]$DbIdentifier = "csc3074-meeting-room-mysql"
 )
 
 $ErrorActionPreference = "Stop"
@@ -47,6 +48,13 @@ switch ($Action) {
             --names $AlbName `
             --query "LoadBalancers[*].[LoadBalancerName,State.Code,DNSName]" `
             --output table 2>$null
+
+        Write-Host "`n=== RDS MySQL ($DbIdentifier) ==="
+        aws rds describe-db-instances `
+            --region $Region `
+            --db-instance-identifier $DbIdentifier `
+            --query "DBInstances[*].[DBInstanceIdentifier,DBInstanceStatus,EngineVersion,StorageEncrypted]" `
+            --output table 2>$null
     }
 
     "up" {
@@ -67,6 +75,8 @@ switch ($Action) {
             --auto-scaling-group-name $AsgName `
             --min-size 0 `
             --desired-capacity 0
+        Write-Host "Stopping RDS '$DbIdentifier' (if running)..."
+        aws rds stop-db-instance --region $Region --db-instance-identifier $DbIdentifier 2>$null | Out-Null
         Write-Host "Done! Reminder: the ALB continues incurring hourly base cost until you run '-Action down'."
     }
 
@@ -74,6 +84,8 @@ switch ($Action) {
         if (-not (Get-Command aws -ErrorAction SilentlyContinue)) {
             throw "AWS CLI ('aws') is not installed or not on PATH."
         }
+        Write-Host "Starting RDS '$DbIdentifier' (if stopped)..."
+        aws rds start-db-instance --region $Region --db-instance-identifier $DbIdentifier 2>$null | Out-Null
         Write-Host "Restoring ASG '$AsgName' to min=2, desired=2, max=3..."
         aws autoscaling update-auto-scaling-group `
             --region $Region `

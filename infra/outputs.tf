@@ -57,3 +57,13 @@ output "ec2_instance_profile_name" {
   description = "IAM Instance Profile name attached to EC2 instances."
   value       = local.effective_instance_profile_name
 }
+
+output "s3_room_images_bucket" {
+  description = "Private AES256-encrypted S3 bucket storing room photos."
+  value       = local.room_images_bucket_name
+}
+
+output "rds_mysql_endpoint" {
+  description = "Private RDS MySQL 8.4 hostname (no port)."
+  value       = aws_db_instance.mysql.address
+}
